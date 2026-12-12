@@ -1,16 +1,22 @@
 package devPilot.backend.services;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.client.RestClient;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import devPilot.backend.dto.CitationDto;
@@ -24,12 +30,12 @@ import devPilot.backend.repository.ChatMessageRepository;
 import devPilot.backend.repository.ChatSessionRepository;
 import devPilot.backend.repository.RepositoryJpaRepository;
 import lombok.extern.slf4j.Slf4j;
-import reactor.core.publisher.Flux;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
  * Manages RAG chat sessions, prompt assembly from retrieved pgvector code chunks,
- * and SSE token streaming via Spring AI {@link ChatClient}.
+ * and SSE token streaming against the configured Gemini OpenAI-compatible chat completions endpoint.
  */
 @Service
 @Slf4j
@@ -54,7 +60,10 @@ public class ChatService {
     private final RepositoryJpaRepository repositoryJpaRepository;
     private final IndexingService indexingService;
     private final ObjectMapper objectMapper;
-    private final ChatClient chatClient;
+    private final RestClient restClient;
+    private final String completionsPath;
+    private final String apiKey;
+    private final String chatModel;
 
     public ChatService(
             ChatSessionRepository chatSessionRepository,
@@ -62,13 +71,20 @@ public class ChatService {
             RepositoryJpaRepository repositoryJpaRepository,
             IndexingService indexingService,
             ObjectMapper objectMapper,
-            ChatClient.Builder chatClientBuilder) {
+            @Value("${spring.ai.openai.base-url:https://generativelanguage.googleapis.com/v1beta/openai}") String baseUrl,
+            @Value("${spring.ai.openai.chat.completions-path:/chat/completions}") String completionsPath,
+            @Value("${spring.ai.openai.api-key}") String apiKey,
+            @Value("${spring.ai.openai.chat.options.model:gemini-3.5-flash-lite}") String chatModel) {
         this.chatSessionRepository = chatSessionRepository;
         this.chatMessageRepository = chatMessageRepository;
         this.repositoryJpaRepository = repositoryJpaRepository;
         this.indexingService = indexingService;
         this.objectMapper = objectMapper;
-        this.chatClient = chatClientBuilder.build();
+        String normalizedBase = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+        this.restClient = RestClient.builder().baseUrl(normalizedBase).build();
+        this.completionsPath = completionsPath.startsWith("/") ? completionsPath : "/" + completionsPath;
+        this.apiKey = apiKey;
+        this.chatModel = chatModel;
     }
 
     /**
@@ -198,29 +214,7 @@ public class ChatService {
             String userPrompt = buildUserPrompt(repoFullName, chunks, recentHistory, userMessage);
             StringBuilder fullResponse = new StringBuilder();
 
-            Flux<String> tokenStream = chatClient.prompt()
-                    .system(SYSTEM_PROMPT)
-                    .user(userPrompt)
-                    .stream()
-                    .content();
-
-            tokenStream.doOnNext(chunk -> {
-                if (chunk == null || chunk.isEmpty()) {
-                    return;
-                }
-                fullResponse.append(chunk);
-                if (!disconnected.get()) {
-                    try {
-                        emitter.send(SseEmitter.event()
-                                .name("token")
-                                .data(Map.of("text", chunk)));
-                    } catch (IOException | IllegalStateException sendEx) {
-                        disconnected.set(true);
-                        log.debug("SSE client disconnected during streaming for session {}: {}",
-                                sessionId, sendEx.getMessage());
-                    }
-                }
-            }).blockLast();
+            streamGeminiChatCompletions(userPrompt, emitter, disconnected, sessionId, fullResponse);
 
             ChatSession managedSession = chatSessionRepository.findById(sessionId)
                     .orElseThrow(() -> new IllegalStateException("Chat session not found: " + sessionId));
@@ -244,9 +238,93 @@ public class ChatService {
         } catch (Exception ex) {
             log.error("Error streaming RAG chat response for session {}: {}", sessionId, ex.getMessage(), ex);
             if (!disconnected.get()) {
-                emitter.completeWithError(ex);
+                String errorMessage = (ex.getMessage() != null && !ex.getMessage().isBlank())
+                        ? ex.getMessage()
+                        : "Failed to stream assistant response";
+                try {
+                    emitter.send(SseEmitter.event()
+                            .name("error")
+                            .data(Map.of("message", errorMessage)));
+                    emitter.complete();
+                } catch (IOException | IllegalStateException sendEx) {
+                    disconnected.set(true);
+                    emitter.completeWithError(ex);
+                }
             }
         }
+    }
+
+    private void streamGeminiChatCompletions(
+            String userPrompt,
+            SseEmitter emitter,
+            AtomicBoolean disconnected,
+            UUID sessionId,
+            StringBuilder fullResponse) {
+        Map<String, Object> requestBody = new LinkedHashMap<>();
+        requestBody.put("model", chatModel);
+        requestBody.put("stream", true);
+        requestBody.put("messages", List.of(
+                Map.of("role", "system", "content", SYSTEM_PROMPT),
+                Map.of("role", "user", "content", userPrompt)));
+
+        restClient.post()
+                .uri(completionsPath)
+                .contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.TEXT_EVENT_STREAM)
+                .header("Authorization", "Bearer " + apiKey)
+                .body(requestBody)
+                .exchange((request, response) -> {
+                    if (response.getStatusCode().isError()) {
+                        String errBody = new String(response.getBody().readAllBytes(), StandardCharsets.UTF_8);
+                        throw new IllegalStateException(
+                                "Chat completion request failed (" + response.getStatusCode().value() + "): " + errBody);
+                    }
+
+                    try (BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(response.getBody(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = reader.readLine()) != null) {
+                            if (disconnected.get()) {
+                                break;
+                            }
+                            if (!line.startsWith("data:")) {
+                                continue;
+                            }
+                            String data = line.substring(5).trim();
+                            if (data.isEmpty()) {
+                                continue;
+                            }
+                            if ("[DONE]".equals(data)) {
+                                break;
+                            }
+
+                            JsonNode root = objectMapper.readTree(data);
+                            JsonNode contentNode = root.path("choices").path(0).path("delta").path("content");
+                            if (!contentNode.isString()) {
+                                continue;
+                            }
+                            String chunk = contentNode.asString("");
+                            if (chunk.isEmpty()) {
+                                continue;
+                            }
+
+                            fullResponse.append(chunk);
+                            if (!disconnected.get()) {
+                                try {
+                                    emitter.send(SseEmitter.event()
+                                            .name("token")
+                                            .data(Map.of("text", chunk)));
+                                } catch (IOException | IllegalStateException sendEx) {
+                                    disconnected.set(true);
+                                    log.debug("SSE client disconnected during streaming for session {}: {}",
+                                            sessionId, sendEx.getMessage());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return null;
+                });
     }
 
     private String buildUserPrompt(

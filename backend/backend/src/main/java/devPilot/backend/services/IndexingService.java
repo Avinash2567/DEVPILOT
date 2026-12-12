@@ -31,6 +31,7 @@ public class IndexingService {
 
     private static final int EMBEDDING_BATCH_SIZE = 20;
     private static final int MAX_EMBEDDING_INPUT_CHARS = 6000;
+    private static final long INTER_BATCH_DELAY_MS = 1000L;
 
     private final RepositoryJpaRepository repositoryJpaRepository;
     private final CodeChunkRepository codeChunkRepository;
@@ -109,6 +110,10 @@ public class IndexingService {
                             chunk.content(),
                             vectorLiteral);
                 }
+
+                if (i + EMBEDDING_BATCH_SIZE < allChunks.size()) {
+                    pauseBetweenBatches();
+                }
             }
 
             repo.setIndexStatus(IndexStatus.INDEXED);
@@ -151,6 +156,15 @@ public class IndexingService {
             return text.substring(0, MAX_EMBEDDING_INPUT_CHARS);
         }
         return text;
+    }
+
+    private void pauseBetweenBatches() {
+        try {
+            Thread.sleep(INTER_BATCH_DELAY_MS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while pacing embedding batches", ie);
+        }
     }
 
     private String toVectorString(float[] vector) {

@@ -434,6 +434,15 @@ export default function RepositoryChatPage() {
               : prev
           );
         }
+      } else if (eventType === "error") {
+        let errorMessage = "Failed to stream assistant response.";
+        try {
+          const parsed = JSON.parse(rawData) as { message?: string };
+          if (parsed?.message) errorMessage = parsed.message;
+        } catch {
+          if (rawData) errorMessage = rawData;
+        }
+        throw new Error(errorMessage);
       } else if (eventType === "done") {
         setIsStreaming(false);
         void Promise.all([

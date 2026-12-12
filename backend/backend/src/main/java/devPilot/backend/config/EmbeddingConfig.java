@@ -6,6 +6,8 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.springframework.ai.chat.metadata.DefaultUsage;
 import org.springframework.ai.document.Document;
@@ -37,7 +39,12 @@ import lombok.extern.slf4j.Slf4j;
 public class EmbeddingConfig {
 
     private static final int MAX_RETRIES = 3;
+    private static final int MAX_RATE_LIMIT_RETRIES = 6;
     private static final long INITIAL_BACKOFF_MS = 1500L;
+    private static final long DEFAULT_RATE_LIMIT_WAIT_MS = 32_000L;
+    private static final long MAX_RATE_LIMIT_WAIT_MS = 65_000L;
+    private static final Pattern RETRY_DELAY_PATTERN =
+            Pattern.compile("(?i)(?:\"retryDelay\"\\s*:\\s*\"|retry in )(\\d+(?:\\.\\d+)?)s");
 
     @Bean
     @Primary
@@ -114,7 +121,10 @@ public class EmbeddingConfig {
             String apiKey,
             Map<String, Object> body) {
         long backoffMs = INITIAL_BACKOFF_MS;
-        for (int attempt = 1; ; attempt++) {
+        int transientAttempt = 0;
+        int rateLimitAttempt = 0;
+
+        while (true) {
             try {
                 return restClient.post()
                         .uri(path)
@@ -123,16 +133,41 @@ public class EmbeddingConfig {
                         .body(body)
                         .retrieve()
                         .body(EmbeddingApiResponse.class);
-            } catch (HttpClientErrorException.TooManyRequests | HttpServerErrorException | ResourceAccessException ex) {
-                if (attempt >= MAX_RETRIES) {
+            } catch (HttpClientErrorException.TooManyRequests ex) {
+                rateLimitAttempt++;
+                if (rateLimitAttempt > MAX_RATE_LIMIT_RETRIES) {
+                    throw ex;
+                }
+                long waitMs = resolveRateLimitWaitMs(ex);
+                log.warn("Embedding rate limit hit (attempt {}/{}). Waiting {} ms before retry",
+                        rateLimitAttempt, MAX_RATE_LIMIT_RETRIES, waitMs);
+                sleepQuietly(waitMs);
+            } catch (HttpServerErrorException | ResourceAccessException ex) {
+                transientAttempt++;
+                if (transientAttempt > MAX_RETRIES) {
                     throw ex;
                 }
                 log.warn("Embedding request failed (attempt {}/{}): {}. Retrying in {} ms",
-                        attempt, MAX_RETRIES, ex.getMessage(), backoffMs);
+                        transientAttempt, MAX_RETRIES, ex.getMessage(), backoffMs);
                 sleepQuietly(backoffMs);
                 backoffMs *= 2;
             }
         }
+    }
+
+    private static long resolveRateLimitWaitMs(HttpClientErrorException.TooManyRequests ex) {
+        String responseBody = ex.getResponseBodyAsString();
+        if (responseBody != null && !responseBody.isBlank()) {
+            Matcher matcher = RETRY_DELAY_PATTERN.matcher(responseBody);
+            if (matcher.find()) {
+                String secondsGroup = matcher.group(1);
+                if (secondsGroup != null) {
+                    long parsedMs = (long) Math.ceil(Double.parseDouble(secondsGroup) * 1000.0) + 2000L;
+                    return Math.min(Math.max(parsedMs, 5000L), MAX_RATE_LIMIT_WAIT_MS);
+                }
+            }
+        }
+        return DEFAULT_RATE_LIMIT_WAIT_MS;
     }
 
     private static void sleepQuietly(long millis) {
