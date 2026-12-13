@@ -16,3 +16,7 @@ target/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local IDE and project context
+.vscode/
+GEMINI.md

@@ -5,8 +5,36 @@ DevPilot is an AI-powered codebase assistant that connects to your GitHub reposi
 ## Architecture
 
 - **Database (`docker-compose.yml`, `docker/postgres/init-extensions.sql`)**: PostgreSQL 16 with `pgvector`, `hstore`, and `uuid-ossp` extensions on host port `5435` (`devpilot-postgres`).
-- **Backend (`backend/backend/`)**: Java 21, Spring Boot `4.2.0`, Spring Security (GitHub OAuth2 + HTTP-only JWT cookie), JPA/Hibernate, and Spring AI `2.1.0` configured for Gemini's OpenAI-compatible API (`gemini-2.5-flash` chat + `gemini-embedding-001` embeddings) with SSE streaming (`citations`, `token`, `done`).
+- **Backend (`backend/backend/`)**: Java 21, Spring Boot `4.2.0`, Spring Security (GitHub OAuth2 + HTTP-only JWT cookie), JPA/Hibernate, and Spring AI `2.1.0` configured for Gemini's OpenAI-compatible API (`gemini-3.5-flash-lite` chat + `gemini-embedding-001` embeddings) with direct `RestClient` SSE streaming (`citations`, `token`, `done`).
 - **Frontend (`Client/`)**: Next.js `16.5.1` (App Router, TypeScript), Tailwind CSS v4, `shadcn/ui`, `@tanstack/react-query`, and `react-markdown` + `remark-gfm` for streaming Markdown responses and expandable file/line citations.
+
+### System Flow
+
+```mermaid
+flowchart LR
+    Browser["Browser<br/>Next.js 16 / React 19<br/>Client on port 3000"]
+    GitHub["GitHub App<br/>OAuth2 and repository API"]
+    Backend["Spring Boot 4.2 backend<br/>backend/backend on port 8080<br/>SecurityConfig ASYNC + ERROR dispatchers"]
+    Embeddings["EmbeddingConfig"]
+    Indexing["IndexingService"]
+    Chat["ChatService<br/>direct RestClient SSE"]
+    Postgres["PostgreSQL 16 + pgvector<br/>host port 5435"]
+    Gemini["Google Gemini<br/>gemini-embedding-001<br/>gemini-3.5-flash-lite"]
+
+    Browser -->|"OAuth, REST, SSE"| Backend
+    Backend -->|"GitHub OAuth/API"| GitHub
+    Backend --> Security["Spring Security<br/>JWT cookie + OAuth2"]
+    Backend --> Embeddings
+    Embeddings -->|"embed source/query"| Gemini
+    Embeddings --> Postgres
+    Backend --> Indexing
+    Indexing -->|"fetch and chunk code"| GitHub
+    Indexing -->|"store vectors"| Postgres
+    Backend --> Chat
+    Chat -->|"top-k retrieval"| Postgres
+    Chat -->|"chat completions SSE"| Gemini
+    Browser <-->|"HTTP/SSE"| Chat
+```
 
 ## Required Keys & Configuration
 
